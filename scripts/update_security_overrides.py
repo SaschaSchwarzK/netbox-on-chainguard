@@ -24,6 +24,7 @@ requirements_path = Path(requirements_name)
 lines = [
     line.strip() for line in requirements_path.read_text().splitlines() if line.strip()
 ]
+original_lines = lines.copy()
 positions = {
     name(line): index for index, line in enumerate(lines) if not line.startswith("#")
 }
@@ -106,4 +107,5 @@ if "social-auth-core" in candidates:
     else:
         lines.append(requirement)
 
-requirements_path.write_text("\n".join(lines) + "\n")
+if lines != original_lines:
+    requirements_path.write_text("\n".join(lines) + "\n")

@@ -72,28 +72,50 @@ jobs:
             echo '{"matches":[]}' > before-grype.json
             echo '{"Results":[]}' > before-trivy.json
           fi
-      - name: Raise all fixable vulnerable Python dependency floors
-        run: >-
-          python scripts/update_security_overrides.py before-grype.json before-trivy.json
-          "security-requirements/${{ matrix.version }}.txt"
-      - name: Rebuild from current Chainguard packages and Python constraints
+      - name: Rebuild with the latest Chainguard images and APK packages
         uses: docker/build-push-action@v6
         with:
           context: .
           pull: true
+          no-cache-filters: builder
           load: true
           tags: autopatch:${{ matrix.version }}-r${{ matrix.next_revision }}
           build-args: NETBOX_VERSION=${{ matrix.version }}
-          cache-from: type=gha,scope=netbox-${{ matrix.version }}
-      - name: Scan candidate and create vulnerability delta
-        id: candidate
+      - name: Scan the refreshed candidate
         env:
           CANDIDATE_TAG: ${{ matrix.version }}-r${{ matrix.next_revision }}
         run: |
-          results="$RUNNER_TEMP/autopatch-result"
-          mkdir -p "$results"
           grype "autopatch:${CANDIDATE_TAG}" -o json --file after-grype.json
           trivy image --format json --output after-trivy.json --no-progress "autopatch:${CANDIDATE_TAG}"
+      - name: Raise Python dependency floors for remaining fixable findings
+        id: overrides
+        env:
+          NETBOX_VERSION: ${{ matrix.version }}
+        run: |
+          requirements="security-requirements/${NETBOX_VERSION}.txt"
+          python scripts/update_security_overrides.py after-grype.json after-trivy.json "$requirements"
+          if ! git diff --quiet -- "$requirements"; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Rebuild with updated Python constraints
+        if: steps.overrides.outputs.changed == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: autopatch:${{ matrix.version }}-r${{ matrix.next_revision }}
+          build-args: NETBOX_VERSION=${{ matrix.version }}
+      - name: Verify the final candidate and create vulnerability delta
+        env:
+          CANDIDATE_TAG: ${{ matrix.version }}-r${{ matrix.next_revision }}
+          OVERRIDES_CHANGED: ${{ steps.overrides.outputs.changed }}
+        run: |
+          results="$RUNNER_TEMP/autopatch-result"
+          mkdir -p "$results"
+          if [ "$OVERRIDES_CHANGED" = true ]; then
+            grype "autopatch:${CANDIDATE_TAG}" -o json --file after-grype.json
+            trivy image --format json --output after-trivy.json --no-progress "autopatch:${CANDIDATE_TAG}"
+          fi
           if python scripts/security_report.py report \
             --before before-grype.json before-trivy.json \
             --after after-grype.json after-trivy.json \
