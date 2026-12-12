@@ -90,10 +90,10 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           pattern: scan-report-*
-          path: scan-reports
+          path: ${{ runner.temp }}/scan-reports
           merge-multiple: true
       - name: Update released-image CVE table
-        run: python scripts/update_readme_images.py README.md versions.json scan-reports "$GITHUB_REPOSITORY"
+        run: python scripts/update_readme_images.py README.md versions.json "$RUNNER_TEMP/scan-reports" "$GITHUB_REPOSITORY" --preserve-missing
       - name: Create or update README PR
         id: pr
         uses: peter-evans/create-pull-request@v8
@@ -108,6 +108,7 @@ jobs:
             Updates the released-image table from the latest nightly Grype and Trivy matrix scan.
 
             This is a documentation-only update and does not publish or revise any image.
+          add-paths: README.md
           labels: security,automated,documentation
       - name: Enable automatic merge
         if: steps.pr.outputs.pull-request-number != ''

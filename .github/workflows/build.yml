@@ -24,29 +24,46 @@ jobs:
     outputs:
       versions: ${{ steps.matrix.outputs.versions }}
       latest: ${{ steps.matrix.outputs.latest }}
+      has_versions: ${{ steps.matrix.outputs.has_versions }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - id: matrix
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          if [ "$EVENT_NAME" = push ]; then
-            git show HEAD^:versions.json > /tmp/previous-versions.json 2>/dev/null || echo '{"versions":[]}' > /tmp/previous-versions.json
-            matrix=$(jq -cn \
-              --argjson current "$(cat versions.json)" \
-              --argjson previous "$(cat /tmp/previous-versions.json)" \
-              '{include: [$current.versions[] as $version | select(any($previous.versions[]; .version == $version.version and .revision != $version.revision) or all($previous.versions[]; .version != $version.version)) | {netbox_version: $version.version, revision: $version.revision, image_tag: ($version.version + "-r" + ($version.revision | tostring))}]}' \
-            )
-          else
-            matrix=$(jq -c '{include: [.versions[] | {netbox_version: .version, revision: .revision, image_tag: (.version + "-r" + (.revision | tostring))}]}' versions.json)
+          previous='{"versions":[]}'
+          changed='[]'
+          if [ "$EVENT_NAME" = pull_request ]; then
+            # The first parent of the checked-out merge commit is the PR base.
+            previous=$(git show HEAD^1:versions.json)
+            if git diff --quiet HEAD^1 HEAD -- Dockerfile requirements-container.txt configuration docker scripts/apply_security_overrides.py scripts/security_report.py .github/workflows/build.yml; then
+              changed=$(git diff --name-only HEAD^1 HEAD -- security-requirements/ | jq -Rsc 'split("\n")')
+            else
+              previous='{"versions":[]}'
+            fi
+          elif [ "$EVENT_NAME" = push ] && [[ "$BEFORE_SHA" =~ [1-9a-f] ]]; then
+            previous=$(git show "$BEFORE_SHA:versions.json")
           fi
-          echo "versions=${matrix}" >> "$GITHUB_OUTPUT"
+
+          matrix=$(jq -c --argjson previous "$previous" --argjson changed "$changed" '
+            {include: [.versions[] as $version |
+              select(
+                any($changed[]; . == ("security-requirements/" + $version.version + ".txt"))
+                or all($previous.versions[]; .version != $version.version or .revision != $version.revision)
+              ) |
+              {netbox_version: $version.version, revision: $version.revision,
+               image_tag: ($version.version + "-r" + ($version.revision | tostring))}
+            ]}' versions.json)
+          echo "versions=$matrix" >> "$GITHUB_OUTPUT"
+          echo "has_versions=$(jq -r '.include | length > 0' <<< "$matrix")" >> "$GITHUB_OUTPUT"
           echo "latest=$(jq -r '.versions[-1].version' versions.json)" >> "$GITHUB_OUTPUT"
 
   verify-and-release:
     needs: matrix
+    if: needs.matrix.outputs.has_versions == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.versions) }}
@@ -214,11 +231,11 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           pattern: released-image-report-*
-          path: released-image-reports
+          path: ${{ runner.temp }}/released-image-reports
           merge-multiple: true
       - name: Update released-image CVE table
         run: >-
-          python scripts/update_readme_images.py README.md versions.json released-image-reports
+          python scripts/update_readme_images.py README.md versions.json "$RUNNER_TEMP/released-image-reports"
           "$GITHUB_REPOSITORY" --preserve-missing
       - name: Create or update README PR
         id: pr
@@ -234,6 +251,7 @@ jobs:
             Updates the released-image table from scans of the immutable images that were just published.
 
             This is a documentation-only update and does not publish or revise any image.
+          add-paths: README.md
           labels: security,automated,documentation
       - name: Enable automatic merge
         if: steps.pr.outputs.pull-request-number != ''

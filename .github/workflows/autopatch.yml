@@ -90,22 +90,23 @@ jobs:
         env:
           CANDIDATE_TAG: ${{ matrix.version }}-r${{ matrix.next_revision }}
         run: |
-          mkdir -p autopatch-result
-          grype "autopatch:${CANDIDATE_TAG}" -o json --file after-grype.json || true
-          trivy image --format json --output after-trivy.json --no-progress "autopatch:${CANDIDATE_TAG}" || true
+          results="$RUNNER_TEMP/autopatch-result"
+          mkdir -p "$results"
+          grype "autopatch:${CANDIDATE_TAG}" -o json --file after-grype.json
+          trivy image --format json --output after-trivy.json --no-progress "autopatch:${CANDIDATE_TAG}"
           if python scripts/security_report.py report \
             --before before-grype.json before-trivy.json \
             --after after-grype.json after-trivy.json \
             --image "${REGISTRY}/${IMAGE_NAME}:${CANDIDATE_TAG}" \
-            --output "autopatch-result/${CANDIDATE_TAG}.md"; then
-            touch "autopatch-result/${CANDIDATE_TAG}.clean"
+            --output "$results/${CANDIDATE_TAG}.md"; then
+            touch "$results/${CANDIDATE_TAG}.clean"
           fi
-          cp "security-requirements/${{ matrix.version }}.txt" "autopatch-result/${{ matrix.version }}.requirements.txt"
+          cp "security-requirements/${{ matrix.version }}.txt" "$results/${{ matrix.version }}.requirements.txt"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: autopatch-${{ matrix.version }}
-          path: autopatch-result/
+          path: ${{ runner.temp }}/autopatch-result/
 
   propose:
     if: always() && needs.matrix.result == 'success'
@@ -119,39 +120,40 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           pattern: autopatch-*
-          path: autopatch-result
+          path: ${{ runner.temp }}/autopatch-result
           merge-multiple: true
       - name: Promote clean candidates
         id: promote
         run: |
-          for marker in autopatch-result/*-r*.clean; do
+          results="$RUNNER_TEMP/autopatch-result"
+          for marker in "$results"/*-r*.clean; do
             [ -e "$marker" ] || continue
             candidate=$(basename "$marker" .clean)
             version=${candidate%-r*}
             if ! python scripts/validate_security_overrides.py \
               "security-requirements/${version}.txt" \
-              "autopatch-result/${version}.requirements.txt"; then
+              "$results/${version}.requirements.txt"; then
               echo "Rejecting ${candidate}: security overrides are not monotonic" >&2
               rm "$marker"
             fi
           done
-          versions=$(python scripts/promote_clean_builds.py versions.json autopatch-result)
+          versions=$(python scripts/promote_clean_builds.py versions.json "$results")
           echo "versions=${versions}" >> "$GITHUB_OUTPUT"
           mkdir -p security-reports
-          for marker in autopatch-result/*-r*.clean; do
+          for marker in "$results"/*-r*.clean; do
             [ -e "$marker" ] || continue
             candidate=$(basename "$marker" .clean)
             version=${candidate%-r*}
             revision=${candidate##*-r}
-            cp "autopatch-result/${version}-r${revision}.md" "security-reports/${version}-r${revision}.md"
-            cp "autopatch-result/${version}.requirements.txt" "security-requirements/${version}.txt"
+            cp "$results/${version}-r${revision}.md" "security-reports/${version}-r${revision}.md"
+            cp "$results/${version}.requirements.txt" "security-requirements/${version}.txt"
           done
           {
             echo "This automated update rebuilds NetBox images from the current Chainguard base and the newest allowed Python dependencies."
             echo
             echo "Promoted versions: ${versions:-none}"
             echo
-            for report in autopatch-result/*.md; do [ -e "$report" ] && cat "$report" && echo; done
+            echo "See the committed security reports and the originating Actions run for scan details."
           } > /tmp/autopatch-pr.md
       - name: Create or update autopatch PR
         if: steps.promote.outputs.versions != ''
@@ -165,4 +167,8 @@ jobs:
           commit-message: "chore: release patched NetBox image revisions"
           title: "chore: release patched NetBox image revisions"
           body-path: /tmp/autopatch-pr.md
+          add-paths: |
+            versions.json
+            security-requirements/*.txt
+            security-reports/*.md
           labels: security,automated
